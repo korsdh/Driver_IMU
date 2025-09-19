@@ -36,4 +36,11 @@
         android:text="시작"
         android:layout_marginTop="24dp"/>
 
+    <Button
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:id="@+id/drivingTest"
+        android:layout_marginTop="24dp"
+        android:text="주행 테스트"
+        android:onClick="drivingTest"/>
 </LinearLayout>

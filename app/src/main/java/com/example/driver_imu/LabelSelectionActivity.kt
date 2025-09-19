@@ -7,21 +7,31 @@ import android.widget.Button
 import android.widget.RadioButton
 import android.widget.RadioGroup
 import android.widget.Toast
+import org.pytorch.LiteModuleLoader
 import androidx.appcompat.app.AppCompatActivity
 
 class LabelSelectionActivity : AppCompatActivity() {
     private lateinit var categoryGroup: RadioGroup
     private lateinit var labelGroup: RadioGroup
     private lateinit var startButton: Button
+    private lateinit var drivingTestButton: Button
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Log.d(TAG, "onCreate")
+        try{
+            System.loadLibrary("pytorch_jni_lite")
+            Log.d(TAG, "PyTorch jni lite 라이브러리 로딩 성공")
+        } catch (e: UnsatisfiedLinkError){
+            Log.e(TAG, "PyTorch jni lite 라이브러리 로딩 실패", e)
+        }
+
         setContentView(R.layout.activity_label_selection)
 
         categoryGroup = findViewById(R.id.categoryGroup)
         labelGroup = findViewById(R.id.labelGroup)
         startButton = findViewById(R.id.startButton)
+        drivingTestButton = findViewById(R.id.drivingTest)
 
         categoryGroup.setOnCheckedChangeListener { _, checkedId ->
             labelGroup.removeAllViews()
@@ -56,6 +66,11 @@ class LabelSelectionActivity : AppCompatActivity() {
             }
             Log.d(TAG, "Selected: category=$category, label=${selected.text}")
             intent.putExtra("selected_category", category)
+            startActivity(intent)
+        }
+
+        drivingTestButton.setOnClickListener {
+            val intent = Intent(this, DrivingTestActivity::class.java)
             startActivity(intent)
         }
     }
