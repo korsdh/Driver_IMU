@@ -1,46 +1,63 @@
 <?xml version="1.0" encoding="utf-8"?>
-<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
-    android:layout_height="match_parent"
-    android:orientation="vertical"
-    android:padding="24dp">
+    android:layout_height="match_parent">
 
-    <RadioGroup
-        android:id="@+id/categoryGroup"
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:orientation="horizontal">
-
-        <RadioButton
-            android:id="@+id/radioAbnormal"
-            android:layout_height="wrap_content"
-            android:layout_width="wrap_content"
-            android:text="이상"/>
-        <RadioButton
-            android:id="@+id/radioNormal"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:text="정상"/>
-    </RadioGroup>
-
-    <RadioGroup
-        android:id="@+id/labelGroup"
+    <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:orientation="vertical"
-        android:layout_marginTop="24dp"/>
-    <Button
-        android:id="@+id/startButton"
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:text="시작"
-        android:layout_marginTop="24dp"/>
+        android:padding="24dp">
 
-    <Button
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:id="@+id/drivingTest"
-        android:layout_marginTop="24dp"
-        android:text="주행 테스트"
-        android:onClick="drivingTest"/>
-</LinearLayout>
+        <RadioGroup
+            android:id="@+id/categoryGroup"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal">
+
+            <RadioButton
+                android:id="@+id/radioAbnormal"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="이상" />
+
+            <RadioButton
+                android:id="@+id/radioNormal"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="정상" />
+        </RadioGroup>
+
+        <RadioGroup
+            android:id="@+id/labelGroup"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="24dp"
+            android:orientation="vertical" />
+
+        <Button
+            android:id="@+id/startButton"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="24dp"
+            android:text="주행 데이터 수집 시작" />
+
+        <View
+            android:layout_width="match_parent"
+            android:layout_height="16dp" />
+
+        <Button
+            android:id="@+id/idleMeasureButton"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="배터리 측정 시작 (IDLE, 60분)" />
+
+        <Button
+            android:id="@+id/inferenceMeasureButton"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:text="배터리 측정 시작 (INFERENCE, 60분)" />
+
+    </LinearLayout>
+</ScrollView>

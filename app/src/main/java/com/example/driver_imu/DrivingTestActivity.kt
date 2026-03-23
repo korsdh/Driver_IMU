@@ -18,6 +18,7 @@ import android.util.Log
 import android.view.WindowManager
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import org.json.JSONObject
 import org.pytorch.IValue
@@ -26,9 +27,12 @@ import org.pytorch.Module
 import org.pytorch.Tensor
 import java.io.BufferedReader
 import java.io.File
+import java.io.FileInputStream
 import java.io.InputStreamReader
 import java.util.LinkedList
 import java.util.Locale
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 import kotlin.math.exp
 import kotlin.math.max
 
@@ -36,12 +40,12 @@ class DrivingTestActivity : AppCompatActivity(), SensorEventListener {
 
     private val TAG = "DrivingTestActivity"
 
-    private enum class RunMode {
+    enum class RunMode {
         IDLE,
         INFERENCE
     }
 
-    private data class BatterySnapshot(
+    data class BatterySnapshot(
         val batteryPct: Double?,
         val isCharging: Boolean,
         val plugType: Int,
@@ -66,19 +70,18 @@ class DrivingTestActivity : AppCompatActivity(), SensorEventListener {
     private var model: Module? = null
     private var modelFilePath: String? = null
 
-    // 수집 버퍼: 최근 5초 데이터를 유지하는 큐
+    // 수집 버퍼
     private val dataCollectionBuffer = LinkedList<FloatArray>()
     private var isCollecting = false
-
-    // 마지막 추론 이후 몇 개 샘플이 들어왔는지
     private var samplesSinceLastInference = 0
 
-    // 메타(스케일러/클래스) 동적 로드
+    // 메타
     private lateinit var scalerMean: FloatArray
     private lateinit var scalerStd: FloatArray
     private lateinit var classNames: Array<String>
 
-    // ===== 측정/로깅 =====
+    // 측정/로깅
+    private lateinit var runDir: File
     private lateinit var inferenceLogFile: File
     private lateinit var predictionLogFile: File
     private lateinit var batteryLogFile: File
@@ -87,14 +90,19 @@ class DrivingTestActivity : AppCompatActivity(), SensorEventListener {
 
     private val runId: String = System.currentTimeMillis().toString()
     private var runMode: RunMode = DEFAULT_RUN_MODE
+    private var experimentDurationMs: Long = DEFAULT_EXPERIMENT_DURATION_MS
 
     private var warmupInferenceCount = 0
     private val warmupRuns = 30
     private var measuredInferenceCount = 0
     private var missedDeadlines = 0
 
-    private val resourceLogHandler = Handler(Looper.getMainLooper())
+    private var experimentFinished = false
+    private var exportRequested = false
     private var lastPssLogElapsedMs = 0L
+
+    private val resourceLogHandler = Handler(Looper.getMainLooper())
+    private val stopHandler = Handler(Looper.getMainLooper())
 
     private val resourceLogRunnable = object : Runnable {
         override fun run() {
@@ -110,6 +118,33 @@ class DrivingTestActivity : AppCompatActivity(), SensorEventListener {
         }
     }
 
+    private val stopRunnable = Runnable {
+        finishExperimentAndRequestExport()
+    }
+
+    private val exportZipLauncher =
+        registerForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
+            if (uri == null) {
+                Toast.makeText(
+                    this,
+                    "저장이 취소되었습니다. 로그는 앱 내부 저장소에 남아 있습니다.",
+                    Toast.LENGTH_LONG
+                ).show()
+                finish()
+                return@registerForActivityResult
+            }
+
+            try {
+                exportLogsAsZip(uri)
+                Toast.makeText(this, "로그 ZIP 저장 완료", Toast.LENGTH_LONG).show()
+            } catch (e: Exception) {
+                Log.e(TAG, "ZIP 저장 실패", e)
+                Toast.makeText(this, "ZIP 저장 실패: ${e.message}", Toast.LENGTH_LONG).show()
+            } finally {
+                finish()
+            }
+        }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_driving_test)
@@ -117,6 +152,9 @@ class DrivingTestActivity : AppCompatActivity(), SensorEventListener {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
         runMode = parseRunMode(intent?.getStringExtra(EXTRA_RUN_MODE))
+        experimentDurationMs =
+            intent?.getLongExtra(EXTRA_DURATION_MS, DEFAULT_EXPERIMENT_DURATION_MS)
+                ?: DEFAULT_EXPERIMENT_DURATION_MS
 
         resultTextView = findViewById(R.id.resultTextView)
         sensorDataTextView = findViewById(R.id.sensorDataTextView)
@@ -146,14 +184,17 @@ class DrivingTestActivity : AppCompatActivity(), SensorEventListener {
             appendSystemInfoLog(modelLoadMs = 0.0, modelLoaded = false)
         }
 
-        Log.d(TAG, "Run mode = $runMode, runId = $runId")
+        Log.d(TAG, "Run mode = $runMode, durationMs = $experimentDurationMs, runId = $runId")
     }
 
     override fun onResume() {
         super.onResume()
 
+        if (experimentFinished) return
+
         lastPssLogElapsedMs = 0L
         resourceLogHandler.post(resourceLogRunnable)
+        stopHandler.postDelayed(stopRunnable, experimentDurationMs)
 
         if (runMode == RunMode.INFERENCE) {
             sensorManager.registerListener(this, gyroscopeSensor, SAMPLING_PERIOD_US)
@@ -161,19 +202,22 @@ class DrivingTestActivity : AppCompatActivity(), SensorEventListener {
             startDataCollection()
         } else {
             isCollecting = false
-            resultTextView.text = "IDLE mode\n배터리/PSS 실험 중..."
+            resultTextView.text = "IDLE mode\n배터리/PSS 측정 중...\n(60분 후 자동 종료)"
             sensorDataTextView.text = "센서/추론 비활성"
         }
     }
 
     override fun onPause() {
         super.onPause()
+
         sensorManager.unregisterListener(this)
         stopDataCollection()
         resourceLogHandler.removeCallbacks(resourceLogRunnable)
-    }
 
-    // --- 초기화/로드 ---
+        if (!exportRequested) {
+            stopHandler.removeCallbacks(stopRunnable)
+        }
+    }
 
     private fun parseRunMode(raw: String?): RunMode {
         return when (raw?.trim()?.uppercase(Locale.US)) {
@@ -248,10 +292,9 @@ class DrivingTestActivity : AppCompatActivity(), SensorEventListener {
         }
     }
 
-    // --- 5초 rolling queue 수집 시작/종료 ---
-
     private fun startDataCollection() {
         if (isCollecting) return
+
         isCollecting = true
         dataCollectionBuffer.clear()
         samplesSinceLastInference = 0
@@ -259,19 +302,16 @@ class DrivingTestActivity : AppCompatActivity(), SensorEventListener {
         measuredInferenceCount = 0
         missedDeadlines = 0
 
-        resultTextView.text = "데이터 수집 중... (${WINDOW_SEC}초)"
-        Log.d(TAG, "데이터 수집 시작 (5초 윈도우, 1초 슬라이드). runId=$runId")
+        resultTextView.text = "INFERENCE mode\n데이터 수집 중... (${WINDOW_SEC}초)"
+        Log.d(TAG, "데이터 수집 시작")
     }
 
     private fun stopDataCollection() {
         isCollecting = false
-        Log.d(TAG, "데이터 수집 중지.")
     }
 
-    // --- SensorEventListener 구현 ---
-
     override fun onSensorChanged(event: SensorEvent) {
-        if (!isCollecting || runMode != RunMode.INFERENCE) return
+        if (!isCollecting || runMode != RunMode.INFERENCE || experimentFinished) return
 
         when (event.sensor.type) {
             Sensor.TYPE_GYROSCOPE ->
@@ -303,7 +343,7 @@ class DrivingTestActivity : AppCompatActivity(), SensorEventListener {
             if (dataCollectionBuffer.size < SAMPLES_PER_WIN) {
                 val percent =
                     (dataCollectionBuffer.size.toFloat() / SAMPLES_PER_WIN.toFloat() * 100).toInt()
-                resultTextView.text = "데이터 수집 중...\n(초기 데이터 수집 ${percent}%)"
+                resultTextView.text = "INFERENCE mode\n초기 데이터 수집 ${percent}%"
                 return
             }
 
@@ -318,7 +358,6 @@ class DrivingTestActivity : AppCompatActivity(), SensorEventListener {
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
 
-    /** (N,T,F) 배치 생성: sliding window */
     private fun createSlidWin(
         data: List<FloatArray>,
         timeSteps: Int,
@@ -332,8 +371,6 @@ class DrivingTestActivity : AppCompatActivity(), SensorEventListener {
         }
         return sequences
     }
-
-    // --- 5초 큐를 이용한 soft voting 방식 batch 추론 + metric 계측 ---
 
     private fun performBatchInference() {
         val m = model ?: run {
@@ -470,8 +507,6 @@ class DrivingTestActivity : AppCompatActivity(), SensorEventListener {
         }
     }
 
-    // --- softmax / argmax 유틸 ---
-
     private fun softmax(src: FloatArray, start: Int, len: Int): FloatArray {
         var maxLogit = src[start]
         for (i in 1 until len) maxLogit = max(maxLogit, src[start + i])
@@ -503,8 +538,6 @@ class DrivingTestActivity : AppCompatActivity(), SensorEventListener {
         return bi
     }
 
-    // -------- JSON util --------
-
     private fun readJsonAsset(path: String): JSONObject {
         assets.open(path).use { ins ->
             val reader = BufferedReader(InputStreamReader(ins))
@@ -518,16 +551,15 @@ class DrivingTestActivity : AppCompatActivity(), SensorEventListener {
         }
     }
 
-    // ===== 로깅 파일 초기화 =====
-
     private fun initLogFiles() {
-        inferenceLogFile = File(filesDir, "inference_latency_log.csv")
-        predictionLogFile = File(filesDir, "prediction_log.csv")
-        batteryLogFile = File(filesDir, "battery_log.csv")
-        pssLogFile = File(filesDir, "pss_log.csv")
-        systemInfoLogFile = File(filesDir, "system_info_log.csv")
+        runDir = File(filesDir, "battery_run_${runMode.name.lowercase(Locale.US)}_$runId")
+        if (!runDir.exists()) runDir.mkdirs()
 
-        Log.d(TAG, "filesDir = ${filesDir.absolutePath}")
+        inferenceLogFile = File(runDir, "inference_latency_log.csv")
+        predictionLogFile = File(runDir, "prediction_log.csv")
+        batteryLogFile = File(runDir, "battery_log.csv")
+        pssLogFile = File(runDir, "pss_log.csv")
+        systemInfoLogFile = File(runDir, "system_info_log.csv")
 
         if (!inferenceLogFile.exists()) {
             inferenceLogFile.appendText(
@@ -553,7 +585,7 @@ class DrivingTestActivity : AppCompatActivity(), SensorEventListener {
 
         if (!systemInfoLogFile.exists()) {
             systemInfoLogFile.appendText(
-                "runId,timestampMs,mode,modelLoaded,modelPath,modelSizeMb,modelLoadMs,warmupRuns,fs,windowSec,stepSec,timeSteps,stride,nFeatures,batteryLogIntervalMs,pssLogIntervalMs\n"
+                "runId,timestampMs,mode,modelLoaded,modelPath,modelSizeMb,modelLoadMs,warmupRuns,fs,windowSec,stepSec,timeSteps,stride,nFeatures,batteryLogIntervalMs,pssLogIntervalMs,experimentDurationMs\n"
             )
         }
     }
@@ -588,7 +620,8 @@ class DrivingTestActivity : AppCompatActivity(), SensorEventListener {
                 append(STRIDE).append(',')
                 append(N_FEATURES).append(',')
                 append(BATTERY_LOG_INTERVAL_MS).append(',')
-                append(PSS_LOG_INTERVAL_MS).append('\n')
+                append(PSS_LOG_INTERVAL_MS).append(',')
+                append(experimentDurationMs).append('\n')
             }
         )
     }
@@ -642,8 +675,6 @@ class DrivingTestActivity : AppCompatActivity(), SensorEventListener {
             }
         )
     }
-
-    // ===== 배터리 / 메모리 수집 =====
 
     private fun getBatteryManager(): BatteryManager {
         return getSystemService(Context.BATTERY_SERVICE) as BatteryManager
@@ -728,19 +759,49 @@ class DrivingTestActivity : AppCompatActivity(), SensorEventListener {
     private fun appendPssLog() {
         val ts = System.currentTimeMillis()
         val pssMb = getAppPssMb()
-        pssLogFile.appendText(
-            "$runId,$ts,${runMode.name},${fmt(pssMb)}\n"
-        )
+        pssLogFile.appendText("$runId,$ts,${runMode.name},${fmt(pssMb)}\n")
     }
 
-    // ===== 단위 변환 / CSV helper =====
+    private fun finishExperimentAndRequestExport() {
+        if (experimentFinished) return
+        experimentFinished = true
+        exportRequested = true
+
+        sensorManager.unregisterListener(this)
+        stopDataCollection()
+        resourceLogHandler.removeCallbacks(resourceLogRunnable)
+        stopHandler.removeCallbacks(stopRunnable)
+
+        appendBatteryLog()
+        appendPssLog()
+
+        resultTextView.text = "실험 종료\n로그 저장 위치를 선택하세요."
+        sensorDataTextView.text = "ZIP 내보내기 준비 중..."
+
+        val zipName = "driver_imu_${runMode.name.lowercase(Locale.US)}_$runId.zip"
+        exportZipLauncher.launch(zipName)
+    }
+
+    private fun exportLogsAsZip(uri: android.net.Uri) {
+        contentResolver.openOutputStream(uri)?.use { output ->
+            ZipOutputStream(output).use { zos ->
+                val files = runDir.listFiles()?.sortedBy { it.name } ?: emptyList()
+                for (file in files) {
+                    if (!file.isFile) continue
+
+                    FileInputStream(file).use { fis ->
+                        zos.putNextEntry(ZipEntry(file.name))
+                        fis.copyTo(zos)
+                        zos.closeEntry()
+                    }
+                }
+            }
+        } ?: throw IllegalStateException("OutputStream을 열 수 없습니다.")
+    }
 
     private fun uaToMa(v: Int?): Double? = v?.toDouble()?.div(1000.0)
-
     private fun uahToMah(v: Int?): Double? = v?.toDouble()?.div(1000.0)
-
     private fun nwhToMwh(v: Long?): Double? = v?.toDouble()?.div(1_000_000.0)
-
     private fun csvOrBlank(v: Any?): String = v?.toString() ?: ""
 
     private fun fmt(v: Double?): String {
@@ -752,26 +813,25 @@ class DrivingTestActivity : AppCompatActivity(), SensorEventListener {
     }
 
     companion object {
-        private const val EXTRA_RUN_MODE = "run_mode"
+        const val EXTRA_RUN_MODE = "run_mode"
+        const val EXTRA_DURATION_MS = "duration_ms"
+        const val DEFAULT_EXPERIMENT_DURATION_MS = 60 * 60 * 1000L
+
         private val DEFAULT_RUN_MODE = RunMode.INFERENCE
 
-        // 입력 윈도우 설정
         private const val TIME_STEPS = 128
         private const val STRIDE = 32
         private const val N_FEATURES = 6
 
-        // 샘플링/슬라이딩 설정
         private const val FS = 100
         private const val WINDOW_SEC = 5
         private const val STEP_SEC = 1
         private const val SAMPLES_PER_WIN = WINDOW_SEC * FS
         private const val SAMPLES_PER_STEP = STEP_SEC * FS
 
-        // 센서 샘플링 주기 (마이크로초)
         private const val SAMPLING_PERIOD_US: Int = 10000
 
-        // 로깅 주기
-        private const val BATTERY_LOG_INTERVAL_MS = 1000L   // 실시간 전류 trace용
+        private const val BATTERY_LOG_INTERVAL_MS = 1000L
         private const val PSS_LOG_INTERVAL_MS = 5000L
     }
 }
