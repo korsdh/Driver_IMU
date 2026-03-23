@@ -1,0 +1,8 @@
+runId,timestampMs,modelPath,modelSizeMb,modelLoadMs,warmupRuns,fs,windowSec,stepSec,timeSteps,stride,nFeatures
+1773641579997,1773641580034,/data/user/0/com.example.driver_imu/cache/driver_classification.ptl,0.3908987045288086,18.650677,30,100,5,1,128,32,6
+1773642828429,1773642828468,/data/user/0/com.example.driver_imu/cache/driver_classification.ptl,0.3908987045288086,4.42474,30,100,5,1,128,32,6
+1773642828902,1773642828929,/data/user/0/com.example.driver_imu/cache/driver_classification.ptl,0.3908987045288086,4.26125,30,100,5,1,128,32,6
+1773642833767,1773642833787,/data/user/0/com.example.driver_imu/cache/driver_classification.ptl,0.3908987045288086,4.417344,30,100,5,1,128,32,6
+1773652529550,1773652529579,/data/user/0/com.example.driver_imu/cache/driver_classification.ptl,0.3908987045288086,12.135885,30,100,5,1,128,32,6
+1773928213416,1773928213478,/data/user/0/com.example.driver_imu/cache/driver_classification.ptl,0.3908987045288086,39.673073,30,100,5,1,128,32,6
+1773928222016,1773928222042,/data/user/0/com.example.driver_imu/cache/driver_classification.ptl,0.3908987045288086,4.244166,30,100,5,1,128,32,6

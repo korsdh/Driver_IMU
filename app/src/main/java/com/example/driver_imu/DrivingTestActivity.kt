@@ -1,250 +1,777 @@
 package com.example.driver_imu
 
+import android.app.ActivityManager
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.os.BatteryManager
 import android.os.Bundle
-import android.os.CountDownTimer
+import android.os.Debug
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
+import android.view.WindowManager
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import org.json.JSONObject
 import org.pytorch.IValue
 import org.pytorch.LiteModuleLoader
 import org.pytorch.Module
 import org.pytorch.Tensor
-import java.util.*
+import java.io.BufferedReader
+import java.io.File
+import java.io.InputStreamReader
+import java.util.LinkedList
+import java.util.Locale
+import kotlin.math.exp
+import kotlin.math.max
 
 class DrivingTestActivity : AppCompatActivity(), SensorEventListener {
 
     private val TAG = "DrivingTestActivity"
 
-    // 센서 관리
+    private enum class RunMode {
+        IDLE,
+        INFERENCE
+    }
+
+    private data class BatterySnapshot(
+        val batteryPct: Double?,
+        val isCharging: Boolean,
+        val plugType: Int,
+        val currentNowUa: Int?,
+        val currentAvgUa: Int?,
+        val chargeCounterUah: Int?,
+        val energyCounterNwh: Long?
+    )
+
+    // 센서
     private lateinit var sensorManager: SensorManager
     private var gyroscopeSensor: Sensor? = null
     private var accelerometerSensor: Sensor? = null
     private val gyroscopeValues = FloatArray(3)
     private val accelerometerValues = FloatArray(3)
 
-    // UI 요소
+    // UI
     private lateinit var resultTextView: TextView
     private lateinit var sensorDataTextView: TextView
 
-    // PyTorch 모델
+    // PyTorch Mobile
     private var model: Module? = null
-    // 10초간 센서 데이터를 수집할 버퍼
+    private var modelFilePath: String? = null
+
+    // 수집 버퍼: 최근 5초 데이터를 유지하는 큐
     private val dataCollectionBuffer = LinkedList<FloatArray>()
     private var isCollecting = false
-    private var countDownTimer: CountDownTimer? = null
 
-    private val handler = Handler(Looper.getMainLooper())
-    private var restartRunnable: Runnable? = null
+    // 마지막 추론 이후 몇 개 샘플이 들어왔는지
+    private var samplesSinceLastInference = 0
+
+    // 메타(스케일러/클래스) 동적 로드
+    private lateinit var scalerMean: FloatArray
+    private lateinit var scalerStd: FloatArray
+    private lateinit var classNames: Array<String>
+
+    // ===== 측정/로깅 =====
+    private lateinit var inferenceLogFile: File
+    private lateinit var predictionLogFile: File
+    private lateinit var batteryLogFile: File
+    private lateinit var pssLogFile: File
+    private lateinit var systemInfoLogFile: File
+
+    private val runId: String = System.currentTimeMillis().toString()
+    private var runMode: RunMode = DEFAULT_RUN_MODE
+
+    private var warmupInferenceCount = 0
+    private val warmupRuns = 30
+    private var measuredInferenceCount = 0
+    private var missedDeadlines = 0
+
+    private val resourceLogHandler = Handler(Looper.getMainLooper())
+    private var lastPssLogElapsedMs = 0L
+
+    private val resourceLogRunnable = object : Runnable {
+        override fun run() {
+            appendBatteryLog()
+
+            val nowElapsed = SystemClock.elapsedRealtime()
+            if (nowElapsed - lastPssLogElapsedMs >= PSS_LOG_INTERVAL_MS) {
+                appendPssLog()
+                lastPssLogElapsedMs = nowElapsed
+            }
+
+            resourceLogHandler.postDelayed(this, BATTERY_LOG_INTERVAL_MS)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_driving_test)
 
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+
+        runMode = parseRunMode(intent?.getStringExtra(EXTRA_RUN_MODE))
+
         resultTextView = findViewById(R.id.resultTextView)
         sensorDataTextView = findViewById(R.id.sensorDataTextView)
 
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
-        gyroscopeSensor = sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
-        accelerometerSensor = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
 
-        if (gyroscopeSensor == null || accelerometerSensor == null) {
-            Toast.makeText(this, "필요한 센서(자이로, 가속도)가 없습니다.", Toast.LENGTH_SHORT).show()
-            finish(); return
+        if (runMode == RunMode.INFERENCE) {
+            gyroscopeSensor = sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
+            accelerometerSensor = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+
+            if (gyroscopeSensor == null || accelerometerSensor == null) {
+                Toast.makeText(this, "필요한 센서(자이로, 가속도)가 없습니다.", Toast.LENGTH_SHORT).show()
+                finish()
+                return
+            }
         }
 
-        try {
-            val modelPath = Utils.assetFilePath(this, "driver_classification.ptl")
-            model = LiteModuleLoader.load(modelPath)
-            Log.d(TAG, "PyTorch 모델 로딩 성공!")
-        } catch (e: Exception) {
-            Log.e(TAG, "모델 로딩 실패", e)
+        initLogFiles()
+
+        if (runMode == RunMode.INFERENCE) {
+            val modelLoadMs = loadModel()
+            loadMetadata()
+            appendSystemInfoLog(modelLoadMs = modelLoadMs, modelLoaded = model != null)
+        } else {
+            resultTextView.text = "IDLE mode\n배터리/PSS만 기록"
+            sensorDataTextView.text = "센서/추론 비활성"
+            appendSystemInfoLog(modelLoadMs = 0.0, modelLoaded = false)
         }
+
+        Log.d(TAG, "Run mode = $runMode, runId = $runId")
     }
 
-    // [수정] 액티비티가 화면에 보이면 자동으로 데이터 수집 사이클 시작
     override fun onResume() {
         super.onResume()
-        sensorManager.registerListener(this, gyroscopeSensor, SAMPLING_PERIOD_US)
-        sensorManager.registerListener(this, accelerometerSensor, SAMPLING_PERIOD_US)
-        // 첫 분석 사이클 시작
-        startDataCollection()
+
+        lastPssLogElapsedMs = 0L
+        resourceLogHandler.post(resourceLogRunnable)
+
+        if (runMode == RunMode.INFERENCE) {
+            sensorManager.registerListener(this, gyroscopeSensor, SAMPLING_PERIOD_US)
+            sensorManager.registerListener(this, accelerometerSensor, SAMPLING_PERIOD_US)
+            startDataCollection()
+        } else {
+            isCollecting = false
+            resultTextView.text = "IDLE mode\n배터리/PSS 실험 중..."
+            sensorDataTextView.text = "센서/추론 비활성"
+        }
     }
 
-    // [수정] 액티비티가 화면에서 사라지면 센서와 타이머 모두 중지
     override fun onPause() {
         super.onPause()
         sensorManager.unregisterListener(this)
         stopDataCollection()
+        resourceLogHandler.removeCallbacks(resourceLogRunnable)
     }
 
-    private fun startDataCollection() {
-        if (isCollecting) return // 이미 수집 중이면 중복 실행 방지
+    // --- 초기화/로드 ---
 
+    private fun parseRunMode(raw: String?): RunMode {
+        return when (raw?.trim()?.uppercase(Locale.US)) {
+            "IDLE" -> RunMode.IDLE
+            "INFERENCE" -> RunMode.INFERENCE
+            else -> DEFAULT_RUN_MODE
+        }
+    }
+
+    private fun loadModel(): Double {
+        return try {
+            val loadStartNs = SystemClock.elapsedRealtimeNanos()
+            modelFilePath = Utils.assetFilePath(this, "driver_classification.ptl")
+            model = LiteModuleLoader.load(modelFilePath)
+            val loadEndNs = SystemClock.elapsedRealtimeNanos()
+
+            Log.d(TAG, "PyTorch 모델 로딩 성공")
+            (loadEndNs - loadStartNs) / 1_000_000.0
+        } catch (e: Exception) {
+            Log.e(TAG, "모델 로딩 실패", e)
+            -1.0
+        }
+    }
+
+    private fun loadMetadata() {
+        try {
+            val scalerJson = readJsonAsset("meta/scaler.json")
+            val meanArr = scalerJson.getJSONArray("mean")
+            val scaleArr = scalerJson.getJSONArray("scale")
+
+            require(meanArr.length() == N_FEATURES && scaleArr.length() == N_FEATURES) {
+                "Scaler length mismatch with N_FEATURES=$N_FEATURES"
+            }
+
+            scalerMean = FloatArray(N_FEATURES) { i -> meanArr.getDouble(i).toFloat() }
+            scalerStd = FloatArray(N_FEATURES) { i -> scaleArr.getDouble(i).toFloat() }
+
+            val classesJson = readJsonAsset("meta/classes.json")
+            val classesArr = classesJson.getJSONArray("classes")
+            classNames = Array(classesArr.length()) { i -> classesArr.getString(i) }
+
+            Log.d(TAG, "메타 로딩 성공: classes=${classNames.joinToString()}")
+        } catch (e: Exception) {
+            Log.e(TAG, "메타 로딩 실패. fallback 사용", e)
+
+            classNames = arrayOf(
+                "Hard Acceleration",
+                "Sharp Right-Turn",
+                "Hard Braking",
+                "Sharp Left-Turn",
+                "Right-Avoidance Maneuver",
+                "Normal",
+                "Left-Avoidance Maneuver"
+            )
+
+            scalerMean = floatArrayOf(
+                38.441009572878215f,
+                0.0007319219369152703f,
+                0.0015709023628733539f,
+                0.07144868358082178f,
+                7.934497885272875f,
+                1.4200370812632856f
+            )
+            scalerStd = floatArrayOf(
+                94.3798123729175f,
+                0.3829692795476584f,
+                0.16983469547911526f,
+                3.517027697909278f,
+                3.5560124916708142f,
+                4.855412966054435f
+            )
+        }
+    }
+
+    // --- 5초 rolling queue 수집 시작/종료 ---
+
+    private fun startDataCollection() {
+        if (isCollecting) return
         isCollecting = true
         dataCollectionBuffer.clear()
-        Log.d(TAG, "10초 데이터 수집 시작.")
+        samplesSinceLastInference = 0
+        warmupInferenceCount = 0
+        measuredInferenceCount = 0
+        missedDeadlines = 0
 
-        countDownTimer = object : CountDownTimer(4000, 1000) {
-            override fun onTick(millisUntilFinished: Long) {
-                resultTextView.text = "데이터 수집 중... (${millisUntilFinished / 1000}초)"
-            }
-
-            override fun onFinish() {
-                Log.d(TAG, "10초 데이터 수집 완료. 추론 시작.")
-                // [수정] 추론 중에는 데이터 수집을 멈춤
-                isCollecting = false
-                performBatchInference()
-            }
-        }.start()
+        resultTextView.text = "데이터 수집 중... (${WINDOW_SEC}초)"
+        Log.d(TAG, "데이터 수집 시작 (5초 윈도우, 1초 슬라이드). runId=$runId")
     }
 
     private fun stopDataCollection() {
-        countDownTimer?.cancel()
-        restartRunnable?.let { handler.removeCallbacks(it)}
         isCollecting = false
         Log.d(TAG, "데이터 수집 중지.")
     }
 
+    // --- SensorEventListener 구현 ---
+
     override fun onSensorChanged(event: SensorEvent) {
-        // 데이터 수집 상태일 때만 버퍼에 데이터 추가
-        if (!isCollecting) return
+        if (!isCollecting || runMode != RunMode.INFERENCE) return
 
         when (event.sensor.type) {
-            Sensor.TYPE_GYROSCOPE -> System.arraycopy(event.values, 0, gyroscopeValues, 0, 3)
-            Sensor.TYPE_ACCELEROMETER -> System.arraycopy(event.values, 0, accelerometerValues, 0, 3)
+            Sensor.TYPE_GYROSCOPE ->
+                System.arraycopy(event.values, 0, gyroscopeValues, 0, 3)
+
+            Sensor.TYPE_ACCELEROMETER ->
+                System.arraycopy(event.values, 0, accelerometerValues, 0, 3)
         }
 
         if (event.sensor.type == Sensor.TYPE_ACCELEROMETER) {
-            val currentFeatures = floatArrayOf(
+            val sample = floatArrayOf(
                 gyroscopeValues[0], gyroscopeValues[1], gyroscopeValues[2],
                 accelerometerValues[0], accelerometerValues[1], accelerometerValues[2]
             )
-            dataCollectionBuffer.add(currentFeatures)
+
+            dataCollectionBuffer.add(sample)
+
+            while (dataCollectionBuffer.size > SAMPLES_PER_WIN) {
+                dataCollectionBuffer.removeFirst()
+            }
 
             val sensorText = "Acc: %.2f, %.2f, %.2f\nGyro: %.2f, %.2f, %.2f".format(
+                Locale.US,
                 accelerometerValues[0], accelerometerValues[1], accelerometerValues[2],
                 gyroscopeValues[0], gyroscopeValues[1], gyroscopeValues[2]
             )
             sensorDataTextView.text = sensorText
-        }
-    }
 
-    private fun createSlidWin(data: List<FloatArray>, timeSteps: Int, stride: Int): List<Array<FloatArray>> {
-        val sequences = mutableListOf<Array<FloatArray>>()
-        for (i in 0 until data.size - timeSteps + 1 step stride) {
-            sequences.add(data.subList(i, i + timeSteps).toTypedArray())
-        }
-        return sequences
-    }
+            if (dataCollectionBuffer.size < SAMPLES_PER_WIN) {
+                val percent =
+                    (dataCollectionBuffer.size.toFloat() / SAMPLES_PER_WIN.toFloat() * 100).toInt()
+                resultTextView.text = "데이터 수집 중...\n(초기 데이터 수집 ${percent}%)"
+                return
+            }
 
-    private fun performBatchInference() {
-        if (model == null) {
-            resultTextView.text = "모델 로딩 실패"; return
-        }
-        if (dataCollectionBuffer.size < TIME_STEPS) {
-            resultTextView.text = "데이터 부족(${dataCollectionBuffer.size})";
-            // 데이터가 부족해도 다음 사이클을 다시 시작
-            startDataCollection()
-            return
-        }
+            samplesSinceLastInference += 1
 
-        resultTextView.text = "추론 중..."
-
-        // --- 추론 로직 (이전과 동일) ---
-        val allWindows = createSlidWin(dataCollectionBuffer, TIME_STEPS, STRIDE)
-        if (allWindows.isEmpty()){
-            resultTextView.text = "윈도우 생성 실패";
-            startDataCollection(); return
-        }
-
-        val batchSize = allWindows.size
-        val flatScaledData = FloatArray(batchSize * TIME_STEPS * N_FEATURES)
-        // ... (스케일링 및 텐서 변환 로직은 길어서 생략, 이전 코드와 동일) ...
-        for (winIdx in 0 until batchSize) {
-            val window = allWindows[winIdx]
-            for (i in 0 until TIME_STEPS) {
-                for (j in 0 until N_FEATURES) {
-                    val offset = winIdx * TIME_STEPS * N_FEATURES + i * N_FEATURES + j
-                    flatScaledData[offset] = (window[i][j] - SCALER_MEAN[j]) / SCALER_STD[j]
-                }
+            if (samplesSinceLastInference >= SAMPLES_PER_STEP) {
+                samplesSinceLastInference = 0
+                performBatchInference()
             }
         }
-
-        val shape = longArrayOf(batchSize.toLong(), TIME_STEPS.toLong(), N_FEATURES.toLong())
-        val inputTensor = Tensor.fromBlob(flatScaledData, shape)
-
-        val outputTensor = model!!.forward(IValue.from(inputTensor)).toTensor()
-        val logitsBatch = outputTensor.dataAsFloatArray
-
-        val numClasses = logitsBatch.size / batchSize
-        val avgProbabilities = FloatArray(numClasses)
-        for(i in 0 until batchSize) {
-            val singleLogits = logitsBatch.sliceArray(i * numClasses until (i + 1) * numClasses)
-            val singleProbs = softmax(singleLogits)
-            for (j in singleProbs.indices) {
-                avgProbabilities[j] += singleProbs[j]
-            }
-        }
-        for (i in avgProbabilities.indices) {
-            avgProbabilities[i] /= batchSize.toFloat()
-        }
-
-        val maxScoreIdx = avgProbabilities.indices.maxByOrNull { avgProbabilities[it] } ?: -1
-        val confidence = if(maxScoreIdx != -1) avgProbabilities[maxScoreIdx] else 0.0f
-
-        val confidenceThreshold = 0.30f
-//        val finalPrediction = if (confidence >= confidenceThreshold) CLASS_NAMES[maxScoreIdx] else "정상"
-        val finalPrediction = CLASS_NAMES[maxScoreIdx]
-//        val resultText = "$finalPrediction (신뢰도: ${"%.1f".format(confidence * 100)}%)"
-        val resultText = "$finalPrediction"
-        Log.d(TAG, "10초 분석 결과: $resultText, $confidence")
-
-        runOnUiThread {
-            resultTextView.text = resultText
-        }
-
-        // VVVV [수정] 추론이 끝나면 바로 시작하는 대신 3초 지연 후 다음 사이클 시작 VVVV
-        restartCycleAfterDelay()
-    }
-
-    private fun softmax(logits: FloatArray): FloatArray {
-        // ... (softmax 함수는 이전과 동일)
-        val maxLogit = logits.maxOrNull() ?: 0.0f
-        val exps = logits.map { kotlin.math.exp(it - maxLogit) }
-        val sumExps = exps.sum()
-        if (sumExps == 0f) return FloatArray(logits.size) { 1.0f / logits.size }
-        return exps.map { it / sumExps }.toFloatArray()
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
 
-    private fun restartCycleAfterDelay(){
-        runOnUiThread{
-            val currentText = resultTextView.text.toString().split("\n")[0]
-            resultTextView.text = "$currentText\n"
+    /** (N,T,F) 배치 생성: sliding window */
+    private fun createSlidWin(
+        data: List<FloatArray>,
+        timeSteps: Int,
+        stride: Int
+    ): List<Array<FloatArray>> {
+        val sequences = mutableListOf<Array<FloatArray>>()
+        var i = 0
+        while (i + timeSteps <= data.size) {
+            sequences.add(data.subList(i, i + timeSteps).toTypedArray())
+            i += stride
+        }
+        return sequences
+    }
+
+    // --- 5초 큐를 이용한 soft voting 방식 batch 추론 + metric 계측 ---
+
+    private fun performBatchInference() {
+        val m = model ?: run {
+            resultTextView.text = "모델 로딩 실패"
+            return
         }
 
-        restartRunnable = Runnable{ startDataCollection() }
-        restartRunnable?.let { handler.postDelayed(it, 3000) }
+        if (dataCollectionBuffer.size < TIME_STEPS) {
+            resultTextView.text = "데이터 부족(${dataCollectionBuffer.size})"
+            return
+        }
+
+        val t0 = SystemClock.elapsedRealtimeNanos()
+
+        val tw0 = SystemClock.elapsedRealtimeNanos()
+        val windows = createSlidWin(dataCollectionBuffer, TIME_STEPS, STRIDE)
+        val tw1 = SystemClock.elapsedRealtimeNanos()
+
+        if (windows.isEmpty()) {
+            resultTextView.text = "윈도우 생성 실패"
+            return
+        }
+
+        val tp0 = SystemClock.elapsedRealtimeNanos()
+
+        val batch = windows.size
+        val flat = FloatArray(batch * TIME_STEPS * N_FEATURES)
+
+        var off = 0
+        for (b in 0 until batch) {
+            val win = windows[b]
+            for (t in 0 until TIME_STEPS) {
+                val f = win[t]
+                for (j in 0 until N_FEATURES) {
+                    val denom = if (scalerStd[j] != 0f) scalerStd[j] else 1f
+                    flat[off] = (f[j] - scalerMean[j]) / denom
+                    off += 1
+                }
+            }
+        }
+
+        val shape = longArrayOf(batch.toLong(), TIME_STEPS.toLong(), N_FEATURES.toLong())
+        val inputTensor = Tensor.fromBlob(flat, shape)
+
+        val tp1 = SystemClock.elapsedRealtimeNanos()
+
+        val ti0 = SystemClock.elapsedRealtimeNanos()
+        val out = m.forward(IValue.from(inputTensor)).toTensor()
+        val ti1 = SystemClock.elapsedRealtimeNanos()
+
+        val tt0 = SystemClock.elapsedRealtimeNanos()
+
+        val logits = out.dataAsFloatArray
+        val numClasses = logits.size / batch
+
+        val avgProb = FloatArray(numClasses)
+        for (b in 0 until batch) {
+            val start = b * numClasses
+            val probs = softmax(logits, start, numClasses)
+            for (c in 0 until numClasses) {
+                avgProb[c] += probs[c]
+            }
+        }
+        for (c in 0 until numClasses) {
+            avgProb[c] /= batch.toFloat()
+        }
+
+        val bestIdx = argmax(avgProb)
+        val label = if (bestIdx in classNames.indices) classNames[bestIdx] else "UNKNOWN"
+        val conf = avgProb[bestIdx]
+
+        val probsPerClass = buildString {
+            for (i in 0 until numClasses) {
+                val name = if (i in classNames.indices) classNames[i] else "c$i"
+                val p = avgProb[i] * 100f
+                append("$name: ${String.format(Locale.US, "%.1f", p)}%\n")
+            }
+        }.trimEnd()
+
+        val tt1 = SystemClock.elapsedRealtimeNanos()
+        val t1 = SystemClock.elapsedRealtimeNanos()
+
+        val tWindowMs = (tw1 - tw0) / 1_000_000.0
+        val tPreprocessMs = (tp1 - tp0) / 1_000_000.0
+        val tInferMs = (ti1 - ti0) / 1_000_000.0
+        val tPostMs = (tt1 - tt0) / 1_000_000.0
+        val tTotalMs = (t1 - t0) / 1_000_000.0
+
+        val deadlineMiss = if (tTotalMs > 1000.0) 1 else 0
+        if (deadlineMiss == 1) missedDeadlines++
+
+        val phase = if (warmupInferenceCount < warmupRuns) {
+            warmupInferenceCount++
+            "warmup"
+        } else {
+            measuredInferenceCount++
+            "measured"
+        }
+
+        appendInferenceLog(
+            phase = phase,
+            tWindowMs = tWindowMs,
+            tPreprocessMs = tPreprocessMs,
+            tInferMs = tInferMs,
+            tPostMs = tPostMs,
+            tTotalMs = tTotalMs,
+            deadlineMiss = deadlineMiss,
+            batchSize = batch
+        )
+
+        if (phase == "measured") {
+            appendPredictionLog(
+                label = label,
+                confidence = conf,
+                totalLatencyMs = tTotalMs
+            )
+        }
+
+        Log.d(
+            TAG,
+            "[$phase] total=${String.format(Locale.US, "%.2f", tTotalMs)} ms, " +
+                    "window=${String.format(Locale.US, "%.2f", tWindowMs)} ms, " +
+                    "pre=${String.format(Locale.US, "%.2f", tPreprocessMs)} ms, " +
+                    "infer=${String.format(Locale.US, "%.2f", tInferMs)} ms, " +
+                    "post=${String.format(Locale.US, "%.2f", tPostMs)} ms, " +
+                    "label=$label, conf=${String.format(Locale.US, "%.2f", conf)}, miss=$missedDeadlines"
+        )
+
+        runOnUiThread {
+            val topLine = "Prediction: $label (${(conf * 100).toInt()}%)"
+            val statusLine =
+                "Latency: ${String.format(Locale.US, "%.1f", tTotalMs)} ms | Warmup: $warmupInferenceCount/$warmupRuns | Missed: $missedDeadlines"
+            resultTextView.text = "$topLine\n$statusLine\n\n$probsPerClass"
+        }
+    }
+
+    // --- softmax / argmax 유틸 ---
+
+    private fun softmax(src: FloatArray, start: Int, len: Int): FloatArray {
+        var maxLogit = src[start]
+        for (i in 1 until len) maxLogit = max(maxLogit, src[start + i])
+
+        val exps = FloatArray(len)
+        var sum = 0.0
+        for (i in 0 until len) {
+            val v = exp((src[start + i] - maxLogit).toDouble())
+            exps[i] = v.toFloat()
+            sum += v
+        }
+
+        if (sum == 0.0) return FloatArray(len) { 1f / len }
+
+        val out = FloatArray(len)
+        for (i in 0 until len) out[i] = (exps[i] / sum).toFloat()
+        return out
+    }
+
+    private fun argmax(a: FloatArray): Int {
+        var bi = 0
+        var bv = a[0]
+        for (i in 1 until a.size) {
+            if (a[i] > bv) {
+                bv = a[i]
+                bi = i
+            }
+        }
+        return bi
+    }
+
+    // -------- JSON util --------
+
+    private fun readJsonAsset(path: String): JSONObject {
+        assets.open(path).use { ins ->
+            val reader = BufferedReader(InputStreamReader(ins))
+            val sb = StringBuilder()
+            var line: String? = reader.readLine()
+            while (line != null) {
+                sb.append(line)
+                line = reader.readLine()
+            }
+            return JSONObject(sb.toString())
+        }
+    }
+
+    // ===== 로깅 파일 초기화 =====
+
+    private fun initLogFiles() {
+        inferenceLogFile = File(filesDir, "inference_latency_log.csv")
+        predictionLogFile = File(filesDir, "prediction_log.csv")
+        batteryLogFile = File(filesDir, "battery_log.csv")
+        pssLogFile = File(filesDir, "pss_log.csv")
+        systemInfoLogFile = File(filesDir, "system_info_log.csv")
+
+        Log.d(TAG, "filesDir = ${filesDir.absolutePath}")
+
+        if (!inferenceLogFile.exists()) {
+            inferenceLogFile.appendText(
+                "runId,timestampMs,mode,phase,tWindowMs,tPreprocessMs,tInferMs,tPostMs,tTotalMs,deadlineMiss,batchSize,warmupCount,measuredCount\n"
+            )
+        }
+
+        if (!predictionLogFile.exists()) {
+            predictionLogFile.appendText(
+                "runId,timestampMs,mode,predLabel,confidence,totalLatencyMs,measuredInferenceCount,missedDeadlines\n"
+            )
+        }
+
+        if (!batteryLogFile.exists()) {
+            batteryLogFile.appendText(
+                "runId,timestampMs,mode,batteryPct,isCharging,plugType,currentNowUa,currentNowMa,currentAvgUa,currentAvgMa,chargeCounterUah,chargeCounterMah,energyCounterNwh,energyCounterMwh\n"
+            )
+        }
+
+        if (!pssLogFile.exists()) {
+            pssLogFile.appendText("runId,timestampMs,mode,pssMb\n")
+        }
+
+        if (!systemInfoLogFile.exists()) {
+            systemInfoLogFile.appendText(
+                "runId,timestampMs,mode,modelLoaded,modelPath,modelSizeMb,modelLoadMs,warmupRuns,fs,windowSec,stepSec,timeSteps,stride,nFeatures,batteryLogIntervalMs,pssLogIntervalMs\n"
+            )
+        }
+    }
+
+    private fun appendSystemInfoLog(modelLoadMs: Double, modelLoaded: Boolean) {
+        val ts = System.currentTimeMillis()
+        val modelPath = modelFilePath ?: ""
+        val modelSizeMb = try {
+            if (!modelFilePath.isNullOrEmpty()) {
+                File(modelFilePath!!).length() / (1024.0 * 1024.0)
+            } else {
+                -1.0
+            }
+        } catch (e: Exception) {
+            -1.0
+        }
+
+        systemInfoLogFile.appendText(
+            buildString {
+                append(runId).append(',')
+                append(ts).append(',')
+                append(runMode.name).append(',')
+                append(if (modelLoaded) 1 else 0).append(',')
+                append(modelPath).append(',')
+                append(fmt(modelSizeMb)).append(',')
+                append(fmt(modelLoadMs)).append(',')
+                append(warmupRuns).append(',')
+                append(FS).append(',')
+                append(WINDOW_SEC).append(',')
+                append(STEP_SEC).append(',')
+                append(TIME_STEPS).append(',')
+                append(STRIDE).append(',')
+                append(N_FEATURES).append(',')
+                append(BATTERY_LOG_INTERVAL_MS).append(',')
+                append(PSS_LOG_INTERVAL_MS).append('\n')
+            }
+        )
+    }
+
+    private fun appendInferenceLog(
+        phase: String,
+        tWindowMs: Double,
+        tPreprocessMs: Double,
+        tInferMs: Double,
+        tPostMs: Double,
+        tTotalMs: Double,
+        deadlineMiss: Int,
+        batchSize: Int
+    ) {
+        val ts = System.currentTimeMillis()
+        inferenceLogFile.appendText(
+            buildString {
+                append(runId).append(',')
+                append(ts).append(',')
+                append(runMode.name).append(',')
+                append(phase).append(',')
+                append(fmt(tWindowMs)).append(',')
+                append(fmt(tPreprocessMs)).append(',')
+                append(fmt(tInferMs)).append(',')
+                append(fmt(tPostMs)).append(',')
+                append(fmt(tTotalMs)).append(',')
+                append(deadlineMiss).append(',')
+                append(batchSize).append(',')
+                append(warmupInferenceCount).append(',')
+                append(measuredInferenceCount).append('\n')
+            }
+        )
+    }
+
+    private fun appendPredictionLog(
+        label: String,
+        confidence: Float,
+        totalLatencyMs: Double
+    ) {
+        val ts = System.currentTimeMillis()
+        predictionLogFile.appendText(
+            buildString {
+                append(runId).append(',')
+                append(ts).append(',')
+                append(runMode.name).append(',')
+                append(label).append(',')
+                append(fmt(confidence.toDouble())).append(',')
+                append(fmt(totalLatencyMs)).append(',')
+                append(measuredInferenceCount).append(',')
+                append(missedDeadlines).append('\n')
+            }
+        )
+    }
+
+    // ===== 배터리 / 메모리 수집 =====
+
+    private fun getBatteryManager(): BatteryManager {
+        return getSystemService(Context.BATTERY_SERVICE) as BatteryManager
+    }
+
+    private fun getBatteryIntPropertyOrNull(id: Int): Int? {
+        val value = getBatteryManager().getIntProperty(id)
+        return if (value == Int.MIN_VALUE) null else value
+    }
+
+    private fun getBatteryLongPropertyOrNull(id: Int): Long? {
+        val value = getBatteryManager().getLongProperty(id)
+        return if (value == Long.MIN_VALUE) null else value
+    }
+
+    private fun readBatterySnapshot(): BatterySnapshot {
+        val batteryStatus: Intent? =
+            registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+
+        val level = batteryStatus?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+        val scale = batteryStatus?.getIntExtra(BatteryManager.EXTRA_SCALE, -1) ?: -1
+        val batteryPct = if (level >= 0 && scale > 0) {
+            level * 100.0 / scale.toDouble()
+        } else {
+            null
+        }
+
+        val status = batteryStatus?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+        val isCharging =
+            status == BatteryManager.BATTERY_STATUS_CHARGING ||
+                    status == BatteryManager.BATTERY_STATUS_FULL
+
+        val plugType = batteryStatus?.getIntExtra(BatteryManager.EXTRA_PLUGGED, -1) ?: -1
+
+        return BatterySnapshot(
+            batteryPct = batteryPct,
+            isCharging = isCharging,
+            plugType = plugType,
+            currentNowUa = getBatteryIntPropertyOrNull(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW),
+            currentAvgUa = getBatteryIntPropertyOrNull(BatteryManager.BATTERY_PROPERTY_CURRENT_AVERAGE),
+            chargeCounterUah = getBatteryIntPropertyOrNull(BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER),
+            energyCounterNwh = getBatteryLongPropertyOrNull(BatteryManager.BATTERY_PROPERTY_ENERGY_COUNTER)
+        )
+    }
+
+    private fun appendBatteryLog() {
+        val ts = System.currentTimeMillis()
+        val s = readBatterySnapshot()
+
+        val currentNowMa = uaToMa(s.currentNowUa)
+        val currentAvgMa = uaToMa(s.currentAvgUa)
+        val chargeCounterMah = uahToMah(s.chargeCounterUah)
+        val energyCounterMwh = nwhToMwh(s.energyCounterNwh)
+
+        batteryLogFile.appendText(
+            buildString {
+                append(runId).append(',')
+                append(ts).append(',')
+                append(runMode.name).append(',')
+                append(fmt(s.batteryPct)).append(',')
+                append(if (s.isCharging) 1 else 0).append(',')
+                append(s.plugType).append(',')
+                append(csvOrBlank(s.currentNowUa)).append(',')
+                append(fmt(currentNowMa)).append(',')
+                append(csvOrBlank(s.currentAvgUa)).append(',')
+                append(fmt(currentAvgMa)).append(',')
+                append(csvOrBlank(s.chargeCounterUah)).append(',')
+                append(fmt(chargeCounterMah)).append(',')
+                append(csvOrBlank(s.energyCounterNwh)).append(',')
+                append(fmt(energyCounterMwh)).append('\n')
+            }
+        )
+    }
+
+    private fun getAppPssMb(): Double {
+        val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        val pid = android.os.Process.myPid()
+        val memInfo: Debug.MemoryInfo = am.getProcessMemoryInfo(intArrayOf(pid))[0]
+        return memInfo.totalPss / 1024.0
+    }
+
+    private fun appendPssLog() {
+        val ts = System.currentTimeMillis()
+        val pssMb = getAppPssMb()
+        pssLogFile.appendText(
+            "$runId,$ts,${runMode.name},${fmt(pssMb)}\n"
+        )
+    }
+
+    // ===== 단위 변환 / CSV helper =====
+
+    private fun uaToMa(v: Int?): Double? = v?.toDouble()?.div(1000.0)
+
+    private fun uahToMah(v: Int?): Double? = v?.toDouble()?.div(1000.0)
+
+    private fun nwhToMwh(v: Long?): Double? = v?.toDouble()?.div(1_000_000.0)
+
+    private fun csvOrBlank(v: Any?): String = v?.toString() ?: ""
+
+    private fun fmt(v: Double?): String {
+        return if (v == null || v.isNaN() || v.isInfinite()) {
+            ""
+        } else {
+            String.format(Locale.US, "%.6f", v)
+        }
     }
 
     companion object {
-        private const val TIME_STEPS = 128
-        private const val STRIDE = 64
-        private const val N_FEATURES = 6
-        private const val SAMPLING_PERIOD_US: Int = 20000 // 50Hz
+        private const val EXTRA_RUN_MODE = "run_mode"
+        private val DEFAULT_RUN_MODE = RunMode.INFERENCE
 
-        private val CLASS_NAMES = arrayOf("급가속", "급정지", "급우회전", "급좌회전", "정상") // "정상" 제외
-        // ... (SCALER_MEAN, SCALER_STD는 이전과 동일)
-        private val SCALER_MEAN = floatArrayOf(-0.000193831200f, 0.00745435850f, 0.0223011128f, 0.0348874062f, 6.81952375f, 4.90091115f)
-        private val SCALER_STD = floatArrayOf(0.28170101f, 0.33465226f, 0.29288824f, 2.53196474f, 3.46464365f, 5.30368587f)
+        // 입력 윈도우 설정
+        private const val TIME_STEPS = 128
+        private const val STRIDE = 32
+        private const val N_FEATURES = 6
+
+        // 샘플링/슬라이딩 설정
+        private const val FS = 100
+        private const val WINDOW_SEC = 5
+        private const val STEP_SEC = 1
+        private const val SAMPLES_PER_WIN = WINDOW_SEC * FS
+        private const val SAMPLES_PER_STEP = STEP_SEC * FS
+
+        // 센서 샘플링 주기 (마이크로초)
+        private const val SAMPLING_PERIOD_US: Int = 10000
+
+        // 로깅 주기
+        private const val BATTERY_LOG_INTERVAL_MS = 1000L   // 실시간 전류 trace용
+        private const val PSS_LOG_INTERVAL_MS = 5000L
     }
 }

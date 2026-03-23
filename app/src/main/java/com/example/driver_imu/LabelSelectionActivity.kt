@@ -37,7 +37,7 @@ class LabelSelectionActivity : AppCompatActivity() {
             labelGroup.removeAllViews()
             val labels = if (checkedId == R.id.radioAbnormal) {
                 Log.d(TAG, "Category: 이상")
-                arrayOf("급가속", "급정지", "급좌회전", "급우회전")
+                arrayOf("급가속", "급정지", "급좌회전", "급우회전", "우회피기동", "좌회피기동")
             } else {
                 Log.d(TAG, "Category: 정상")
                 arrayOf("정상 가속", "정상 감속", "정상 좌회전", "정상 우회전")
